@@ -1,0 +1,147 @@
+# Deploys only after frontend changes reach main. Protect main from direct pushes
+# so every run corresponds to a completed pull request.
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - frontend/*
+      - azure-pipelines/frontend-deploy.yml
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  azureServiceConnection: "47839adc-6643-4680-b2dc-e9540cf29b8d"
+  resourceGroup: "ai26s-team-g"
+  appName: "groupg"
+  backendAppName: "groubg"
+  workingDir: "frontend"
+  nodeVersion: "22.x"
+
+stages:
+  - stage: Validate
+    jobs:
+      - job: Frontend
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: "$(nodeVersion)"
+
+          - script: |
+              set -e
+              npm ci
+              npm run lint
+              npx tsc --noEmit
+            displayName: Validate frontend
+            workingDirectory: "$(workingDir)"
+
+  - stage: Deploy
+    dependsOn: Validate
+    condition: succeeded()
+    jobs:
+      - deployment: Frontend
+        environment: production-frontend
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: NodeTool@0
+                  displayName: Use Node $(nodeVersion)
+                  inputs:
+                    versionSpec: "$(nodeVersion)"
+
+                - task: AzureCLI@2
+                  displayName: Resolve backend URL
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      backend_host=$(az webapp show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(backendAppName)" \
+                        --query defaultHostName -o tsv)
+                      echo "##vso[task.setvariable variable=backendBaseUrl]https://${backend_host}"
+
+                - script: |
+                    set -euo pipefail
+                    npm ci
+                    npm run build
+                    mkdir -p .next/standalone/.next
+                    cp -R .next/static .next/standalone/.next/static
+                    if [ -d public ]; then
+                      cp -R public .next/standalone/public
+                    fi
+                  displayName: Build standalone frontend
+                  workingDirectory: "$(workingDir)"
+                  env:
+                    NEXT_PUBLIC_API_BASE_URL: "$(backendBaseUrl)"
+
+                - task: ArchiveFiles@2
+                  displayName: Package standalone frontend
+                  inputs:
+                    rootFolderOrFile: "$(Build.SourcesDirectory)/frontend/.next/standalone"
+                    includeRootFolder: false
+                    archiveType: zip
+                    archiveFile: "$(Pipeline.Workspace)/frontend.zip"
+                    replaceExistingArchive: true
+
+                - task: AzureCLI@2
+                  displayName: Configure frontend App Service
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      az webapp config set \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --linux-fx-version "NODE|22-lts" \
+                        --startup-file "node server.js"
+
+                      az webapp config appsettings set \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --settings \
+                          NODE_ENV=production \
+                          "NEXT_PUBLIC_API_BASE_URL=$(backendBaseUrl)" \
+                          SCM_DO_BUILD_DURING_DEPLOYMENT=false \
+                          ENABLE_ORYX_BUILD=false
+
+                - task: AzureWebApp@1
+                  displayName: Deploy frontend
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    appType: webAppLinux
+                    appName: "$(appName)"
+                    package: "$(Pipeline.Workspace)/frontend.zip"
+                    deploymentMethod: zipDeploy
+
+                - task: AzureCLI@2
+                  displayName: Verify frontend health
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      host=$(az webapp show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --query defaultHostName -o tsv)
+                      for attempt in {1..30}; do
+                        if curl --fail --silent --show-error "https://${host}/" >/dev/null; then
+                          exit 0
+                        fi
+                        sleep 10
+                      done
+                      echo "Frontend did not become healthy within five minutes." >&2
+                      exit 1

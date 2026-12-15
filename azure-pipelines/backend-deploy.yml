@@ -1,0 +1,263 @@
+# Deploys only after backend changes reach main. Protect main from direct pushes
+# so every run corresponds to a completed pull request.
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - backend/*
+      - azure-pipelines/backend-deploy.yml
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  azureServiceConnection: "47839adc-6643-4680-b2dc-e9540cf29b8d"
+  resourceGroup: "ai26s-team-g"
+  appName: "groubg"
+  frontendAppName: "groupg"
+  workingDir: "backend"
+  pythonVersion: "3.12"
+
+stages:
+  - stage: Validate
+    jobs:
+      - job: Backend
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(pythonVersion)"
+
+          - script: |
+              set -e
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt -r requirements-dev.txt
+              ruff check .
+              pytest
+              python scripts/check_documents.py
+            displayName: Validate backend
+            workingDirectory: "$(workingDir)"
+
+  - stage: Deploy
+    dependsOn: Validate
+    condition: succeeded()
+    jobs:
+      - deployment: Backend
+        environment: production-backend
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: Configure backend App Service
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      frontend_host=$(az webapp show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(frontendAppName)" \
+                        --query defaultHostName -o tsv)
+
+                      az webapp config set \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --linux-fx-version "PYTHON|3.12" \
+                        --startup-file "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000" \
+                        --output none
+
+                      az webapp config appsettings set \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --settings \
+                          ENV=production \
+                          COSMOS_ENDPOINT=https://groupg.documents.azure.com:443/ \
+                          "COSMOS_CONNECTION_STRING=@Microsoft.KeyVault(SecretUri=https://groubg-kv.vault.azure.net/secrets/cosmosdb-secret/)" \
+                          COSMOS_DATABASE=contract_platform \
+                          STORAGE_BACKEND=azure_blob \
+                          "AZURE_STORAGE_CONNECTION_STRING=@Microsoft.KeyVault(SecretUri=https://groubg-kv.vault.azure.net/secrets/storagekey/)" \
+                          AZURE_STORAGE_CONTAINER=contracts \
+                          "AZURE_OPENAI_API_KEY=@Microsoft.KeyVault(SecretUri=https://groubg-kv.vault.azure.net/secrets/gpt5-key/)" \
+                          AZURE_OPENAI_ENDPOINT=https://ai26s-master-service.openai.azure.com/ \
+                          AZURE_OPENAI_DEPLOYMENT=gpt-5.4-mini \
+                          AZURE_OPENAI_API_VERSION=2024-10-21 \
+                          "ALLOWED_ORIGINS=https://${frontend_host}" \
+                          SCM_DO_BUILD_DURING_DEPLOYMENT=true \
+                        --output none
+
+                      az webapp log config \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --docker-container-logging filesystem \
+                        --output none
+
+                      subscription_id=$(az account show --query id -o tsv)
+                      reference_uri="https://management.azure.com/subscriptions/${subscription_id}/resourceGroups/$(resourceGroup)/providers/Microsoft.Web/sites/$(appName)/config/configreferences/appsettings?api-version=2026-07-15"
+                      unresolved=""
+                      for attempt in {1..12}; do
+                        references=$(az rest --method GET --uri "$reference_uri")
+                        unresolved=$(echo "$references" | jq -r \
+                          '[.value[] | select(.properties.status != "Resolved") | (.name + ":" + .properties.status)] | join(",")')
+                        if [ -z "$unresolved" ]; then
+                          break
+                        fi
+                        sleep 10
+                      done
+                      if [ -n "$unresolved" ]; then
+                        echo "Unresolved Key Vault references: ${unresolved}" >&2
+                        exit 1
+                      fi
+
+                      # ZIP Deploy returns 403 when the App Service is stopped.
+                      az webapp start \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --output none
+
+                      for attempt in {1..18}; do
+                        state=$(az webapp show \
+                          --resource-group "$(resourceGroup)" \
+                          --name "$(appName)" \
+                          --query state -o tsv)
+                        if [ "$state" = "Running" ]; then
+                          sleep 20
+                          exit 0
+                        fi
+                        sleep 10
+                      done
+
+                      echo "Backend App Service did not enter the Running state." >&2
+                      exit 1
+
+                - task: ArchiveFiles@2
+                  displayName: Package backend
+                  inputs:
+                    rootFolderOrFile: "$(Build.SourcesDirectory)/backend"
+                    includeRootFolder: false
+                    archiveType: zip
+                    archiveFile: "$(Pipeline.Workspace)/backend.zip"
+                    replaceExistingArchive: true
+
+                - task: AzureCLI@2
+                  displayName: Clean previous backend deployment
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      token=$(az account get-access-token \
+                        --resource https://appservice.azure.com/ \
+                        --query accessToken -o tsv)
+                      scm_host=$(az webapp show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --query "hostNameSslStates[?hostType=='Repository'].name | [0]" \
+                        -o tsv)
+
+                      status=$(curl --silent --show-error \
+                        --output /tmp/kudu-cleanup-response \
+                        --write-out "%{http_code}" \
+                      --header "Authorization: Bearer ${token}" \
+                        --request DELETE \
+                        "https://${scm_host}/api/vfs/site/wwwroot/?recursive=true")
+
+                      if [ "$status" != "200" ] && \
+                         [ "$status" != "204" ] && \
+                         [ "$status" != "404" ]; then
+                        cat /tmp/kudu-cleanup-response >&2
+                        echo "Kudu cleanup failed with HTTP ${status}." >&2
+                        exit 1
+                      fi
+
+                - task: AzureWebApp@1
+                  displayName: Deploy backend
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    appType: webAppLinux
+                    appName: "$(appName)"
+                    package: "$(Pipeline.Workspace)/backend.zip"
+                    deploymentMethod: zipDeploy
+
+                - task: AzureCLI@2
+                  displayName: Show backend deployment logs on failure
+                  condition: failed()
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az webapp log deployment show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --output table || true
+
+                - task: AzureCLI@2
+                  displayName: Verify backend health
+                  inputs:
+                    azureSubscription: "$(azureServiceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      host=$(az webapp show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --query defaultHostName -o tsv)
+
+                      # ZIP Deploy can leave a Linux app stopped while the package is activated.
+                      az webapp start \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --output none
+
+                      for attempt in {1..30}; do
+                        state=$(az webapp show \
+                          --resource-group "$(resourceGroup)" \
+                          --name "$(appName)" \
+                          --query state -o tsv)
+                        status=$(curl --silent --show-error \
+                          --max-time 15 \
+                          --output /tmp/backend-health-response \
+                          --write-out "%{http_code}" \
+                          "https://${host}/" || true)
+                        if [[ "$status" =~ ^2 ]]; then
+                          exit 0
+                        fi
+                        echo "Health attempt ${attempt}: app state=${state}, HTTP ${status}"
+                        if [ "$state" = "Stopped" ]; then
+                          break
+                        fi
+                        sleep 10
+                      done
+
+                      echo "Backend did not become healthy." >&2
+                      plan_id=$(az webapp show \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --query serverFarmId -o tsv)
+                      echo "App Service plan usage:"
+                      az rest \
+                        --method GET \
+                        --uri "https://management.azure.com${plan_id}/usages?api-version=2024-11-01" \
+                        --query "value[].{name:name.localizedValue,current:currentValue,limit:limit,unit:unit}" \
+                        --output table || true
+
+                      az webapp log download \
+                        --resource-group "$(resourceGroup)" \
+                        --name "$(appName)" \
+                        --log-file /tmp/backend-logs.zip || true
+                      if [ -f /tmp/backend-logs.zip ]; then
+                        unzip -q /tmp/backend-logs.zip -d /tmp/backend-logs
+                        find /tmp/backend-logs -type f \
+                          \( -name '*docker*.log' -o -name '*default_docker*.log' \) \
+                          -print -exec tail -n 200 {} \; || true
+                      fi
+                      exit 1

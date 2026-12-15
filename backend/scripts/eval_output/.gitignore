@@ -1,0 +1,3 @@
+# evaluation reports are large and machine-specific -- keep them out of git.
+# commit a curated baseline by hand (e.g. baseline-YYYYMMDD.json) with -f if needed.
+*.json
