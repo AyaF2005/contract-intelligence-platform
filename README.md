@@ -40,26 +40,6 @@ Both Cosmos containers are partitioned by `organizationId`, so every organizatio
 | Frontend | Next.js 14, TypeScript, MUI, Tailwind CSS, react-pdf |
 | Quality and delivery | 900+ pytest tests, ruff, Docker (Cosmos emulator), Azure Pipelines CI/CD, Railway, Vercel |
 
-## My role (Aya Fares)
-
-- Set up the backend foundation: the FastAPI skeleton, the data models and the Docker-based local environment, including the migrations used before the team moved from PostgreSQL to Cosmos DB
-- Owned the contract list feature end to end: the list API (paging, sorting, organization scoping), search and filters, and the list page with debounced search, filter dropdowns, pagination and URL-driven state
-- Built the Azure Key Vault and Azure OpenAI clients and the processing-status polling
-- Worked on the approval review experience, and presented the Approver Dashboard in the final demo
-- After the internship, deployed the platform publicly (Railway, Vercel, Cosmos DB), moved the AI calls to Gemini, and added a private workspace for each visitor
-
-## Team
-
-| Member | Focus |
-|---|---|
-| Mohammad Abu Hijleh | Upload, storage and processing pipeline |
-| Abd Alrahman Remawi | Ask AI chat with citations |
-| Nagham Massis | Contract detail page, UI/UX design and design tokens |
-| Yazan Assi | Data access layer, contract detail API, health score |
-| Zaina Abdalhaq | Text extraction, chunking, embeddings, dashboard |
-| Aya Fares | Backend setup, contract list feature, Azure clients, public deployment |
-
-Mentored by Omar Dalal and Ala'aldin Odeh.
 
 ## Repository layout
 
